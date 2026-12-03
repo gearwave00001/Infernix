@@ -401,7 +401,11 @@ public:
                            (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
         const std::size_t pixels = static_cast<std::size_t>(width) * height;
         const bool lossy_webp =
+#if LIBAVCODEC_VERSION_MAJOR >= 63
             (codec_->codec_id == AV_CODEC_ID_WEBP || codec_->codec_id == AV_CODEC_ID_WEBP_ANIM) &&
+#else
+            codec_->codec_id == AV_CODEC_ID_WEBP &&
+#endif
             (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVA420P);
         if (lossy_webp) {
             out.rgb.resize(pixels * 3);
