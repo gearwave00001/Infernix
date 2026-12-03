@@ -230,6 +230,8 @@ std::vector<std::uint32_t> ExpertResidency::split_frames(std::uint32_t frames) c
 }
 
 ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream_t compute, VramBudgetSource& vram) {
+    // The lease check below and the unmaps further down must not straddle a lend from another thread.
+    const std::lock_guard<std::mutex> lock(growth_mutex_);
     Resize out;
     for (const auto& pool : pools_) {
         if (pool.controller->loaned_frames() != 0) {
@@ -1093,6 +1095,8 @@ std::uint32_t ExpertResidency::apply_moves(Pool& pool, cudaStream_t compute) {
 
 ExpertResidency::FrameLease ExpertResidency::lend(std::uint64_t bytes, cudaStream_t compute,
                                                   std::span<const cudaStream_t> writers) {
+    // A resize between this call's frame choice and its first kernel would unmap the run it hands out.
+    const std::lock_guard<std::mutex> lock(growth_mutex_);
     const std::size_t p = lend_pool();
     Pool& pool          = pools_[p];
     const auto count    = static_cast<std::uint32_t>((bytes + pool.pitch - 1) / pool.pitch);
@@ -1147,6 +1151,8 @@ ExpertResidency::FrameLease ExpertResidency::split(FrameLease& lease, std::uint6
 
 void ExpertResidency::give_back(FrameLease& lease, cudaStream_t compute) {
     if (!lease.valid()) { return; }
+    // Shares the pools' command scratch and controller state with resize/lend above.
+    const std::lock_guard<std::mutex> lock(growth_mutex_);
     Pool& pool = pools_[lease.pool];
     pool.commands.clear();
     // Decode rounds reserve landing frames for every layer from the scarcest pool (before_round). With

@@ -53,6 +53,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -295,6 +296,12 @@ private:
         [[nodiscard]] std::uint8_t* base() const noexcept;
     };
 
+    // Xid 31 hunt (2026-11-18): resize()'s "no lease out" check is a point-in-time test, and the unmap lands
+    // after seconds of stream syncs — a lend from another thread inside that window handed out frames the
+    // resize then unmapped (FAULT_PDE under a running prefill). The lending API's "between rounds" contract
+    // was never enforced across the engine's threads; this mutex enforces it between the frame movers and
+    // the lease takers. It also serializes the shared per-pool commands scratch.
+    std::mutex growth_mutex_;
     [[nodiscard]] Pool& pool_of(std::uint32_t key) noexcept { return pools_[pool_of_layer_[key / experts_]]; }
     [[nodiscard]] const Pool& pool_of(std::uint32_t key) const noexcept { return pools_[pool_of_layer_[key / experts_]]; }
     // Frames per pool for `frames` average frames.

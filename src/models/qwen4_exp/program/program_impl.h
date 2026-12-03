@@ -4313,7 +4313,14 @@ private:
         if (stream_lease_.valid() && !prefilling_besides(index)) {
             try { return_stream_lease(); } catch (...) {}
         }
-        if (!prefilling_besides(index)) {
+        // The wide arena's lease is program-shared: a lane outside Phase::Prefill can still be using
+        // it (its last calls are enqueued but not executed, or its walk/replay runs in another
+        // phase), and giving the lease back then refills the frames with expert uploads — and lets a
+        // cache shrink unmap them — under those kernels: the Xid 31 illegal access in count_kernel
+        // (moe_layer.cu:980) caught in a GPU core. Return it only at a point that is safe for every
+        // lane, the same predicate leases_returnable() applies to growth; the last-call site, the
+        // next enter_wide, and hybrid_reclaim return it otherwise, so nothing is lost by waiting.
+        if (!prefilling_besides(index) && !wide_active_ && !walk_.active) {
             try { return_wide_work(); } catch (...) {}
         }
         prefix_release(lane);
@@ -4337,7 +4344,15 @@ private:
         lane.extent       = 0;
         ++revision_;
         kv_busy();
-        try { shrink_kv(); } catch (...) {}
+        // Xid 31 hunt (2026-11-18): this mid-batch shrink unmapped the KV pool's free top right after a
+        // cancelled lane's pages were released — while other lanes' prefills ran and another thread re-used
+        // those pages (crash timeline: cancel → return leases → enter_wide 19 ms later → FAULT_PDE READ).
+        // shrink_kv's contract is "between rounds: nothing reads free pages", which only holds once every
+        // lane is free; the idle path (apply_vram_target) reclaims later, so nothing is lost by waiting.
+        if (std::all_of(lanes_.begin(), lanes_.begin() + static_cast<std::ptrdiff_t>(options_.max_concurrency),
+                        [](const Lane& other) { return other.phase == Phase::Free; })) {
+            try { shrink_kv(); } catch (...) {}
+        }
         // A cache a failure may have left wrong state in (prefix_withdraw could not tell its entries
         // apart) is emptied once no lane maps it.
         if (clear_prefix_on_release_ && prefix_ && !in_transaction() &&
@@ -4975,15 +4990,74 @@ private:
         wide_work_ = chunk_ > plan_.static_columns ? workspace_bytes(c_, options_, plan_, plan_.lanes, chunk_) : 0;
     }
 
+    // Xid 31 hunt (2026-11-17): trace every wide-arena lease transition with its VA range — an Xid
+    // line's "faulted @ 0x…" VA (hex) falls inside the dead lease's range, naming it. Remove after
+    // the fix lands.
+    [[nodiscard]] static std::string hex_text(const std::uintptr_t value) {
+        static constexpr char digits[] = "0123456789abcdef";
+        std::string out;
+        for (std::uintptr_t x = value; x != 0; x >>= 4) { out.insert(out.begin(), digits[x & 0xF]); }
+        return out.empty() ? std::string("0") : out;
+    }
+    // The thread a [wide] line came from: two threads cross at the give-back boundary — this names them.
+    [[nodiscard]] static std::string thread_text() {
+        return " t" + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()) % 1000);
+    }
+    [[nodiscard]] static std::string lease_text(const std::uint32_t pool, const std::uint32_t first,
+                                                const std::uint32_t count, const void* const data) {
+        return count == 0 ? std::string("lease(none)")
+                          : "lease(" + std::to_string(pool) + ":" + std::to_string(first) + "+" + std::to_string(count) +
+                                " @0x" + hex_text(reinterpret_cast<std::uintptr_t>(data)) + ")";
+    }
+
+    // Xid 31 hunt (2026-11-19): a returned frame can still be written by streams give_back's compute event
+    // does not gate — streaming copies pending on the reused `consumed_` events (which the next call
+    // re-records, releasing them late) and the overlap/shared/split passes. Those writes land in frames a
+    // fresh lease has already handed to a running call's arena. Join every writer stream into compute
+    // before the lease goes back, so give_back's ordering event covers them.
+    void fence_side_streams() {
+        const cudaStream_t sides[] = {expert_stream_ ? expert_stream_->stream() : nullptr, overlap_.stream,
+                                      overlap_.shared_stream, overlap_.split_stream};
+        for (const cudaStream_t s : sides) {
+            if (s == nullptr) { continue; }
+            if (wide_fence_ == nullptr) { CUDA_CHECK(cudaEventCreateWithFlags(&wide_fence_, cudaEventDisableTiming)); }
+            CUDA_CHECK(cudaEventRecord(wide_fence_, s));
+            CUDA_CHECK(cudaStreamWaitEvent(device_.stream, wide_fence_, 0));
+        }
+    }
+    // Which writer streams still hold work at the give-back point (cudaStreamQuery never waits; a stream
+    // whose pending copies wait on a stale event shows up here — the writer class named at the next crash).
+    [[nodiscard]] std::string side_busy_text() {
+        const std::pair<const char*, cudaStream_t> probes[] = {
+            {"expert", expert_stream_ ? expert_stream_->stream() : nullptr},
+            {"overlap", overlap_.stream},
+            {"shared", overlap_.shared_stream},
+            {"split", overlap_.split_stream}};
+        std::string busy;
+        for (const auto& [name, s] : probes) {
+            if (s != nullptr && cudaStreamQuery(s) == cudaErrorNotReady) {
+                if (!busy.empty()) { busy += ","; }
+                busy += name;
+            }
+        }
+        return busy.empty() ? std::string("none") : busy;
+    }
+
     void enter_wide(std::int32_t columns) {
         DeviceSpan span{};
         // This call's need, and a lease for the prefilling lanes' remaining calls (one too small for this
         // call is lent again).
         const std::size_t need = wide_bytes_for(columns);
+        const char* source     = "work";
         if (stream_lease_.valid() && stream_wide_bytes_ >= need) {
+            source = "stream";
             span = {stream_wide_lease_.memory.data, need};
         } else {
             if (work_lease_.valid() && work_lease_.memory.bytes < need) {
+                // The frames go straight back to the pool and the lend below can hand them to this very
+                // call while a side stream still writes them (Xid 31 hunt, crash #6).
+                diagnostic("[wide] relend: busy:" + side_busy_text() + thread_text(), DiagnosticLevel::Info);
+                fence_side_streams();
                 residency_->give_back(work_lease_, device_.stream);
                 work_lease_ = {};
             }
@@ -5010,10 +5084,16 @@ private:
             }
             span = work_lease_.valid() ? DeviceSpan{work_lease_.memory.data, need}
                                        : DeviceSpan{wide_fallback_.p, wide_work_};
+            source = work_lease_.valid() ? "work" : "fallback";
         }
         wide_arena_ = std::make_unique<WorkspaceArena>(span);
         std::swap(*work_, *wide_arena_);
         wide_active_ = true;
+        diagnostic("[wide] enter: " + std::to_string(columns) + " columns, " + std::to_string(need >> 20) +
+                       " MiB from " + source + ", span @0x" + hex_text(reinterpret_cast<std::uintptr_t>(span.data)) +
+                       "; " + lease_text(work_lease_.pool, work_lease_.first, work_lease_.count, work_lease_.memory.data) +
+                       thread_text(),
+                   DiagnosticLevel::Info);
     }
 
     void leave_wide() noexcept {
@@ -5025,6 +5105,15 @@ private:
     // After a prompt's last wide call is enqueued: the wide arena's own lease or allocation goes back
     // (the stream lease's part goes back with it).
     void return_wide_work() {
+        diagnostic("[wide] return: " +
+                       lease_text(work_lease_.pool, work_lease_.first, work_lease_.count, work_lease_.memory.data) +
+                       (wide_fallback_.p != nullptr ? ", freeing fallback @0x" +
+                                                          hex_text(reinterpret_cast<std::uintptr_t>(wide_fallback_.p))
+                                                    : std::string()) +
+                       "; wide_active=" + std::string(wide_active_ ? "true" : "false") +
+                       "; busy:" + side_busy_text() + thread_text(),
+                   DiagnosticLevel::Info);
+        fence_side_streams(); // give_back orders compute only — writer streams join first (crash #6)
         if (work_lease_.valid()) { residency_->give_back(work_lease_, device_.stream); }
         work_lease_ = {};
         if (wide_fallback_.p != nullptr) {
@@ -5035,7 +5124,21 @@ private:
 
     // Returns the ring (after the last streamed chunk is enqueued: compute waited for every copy).
     void return_stream_lease() {
-        if (!stream_lease_.valid() || walk_.active) { return; }
+        // The stream lease's wide part can be the arena the *current* call is allocating from (the
+        // stream branch of enter_wide): returning it while wide_active_ frees a running prefill's
+        // buffers — the second lease-return that survived the release() guard fix. Every designed
+        // caller returns at a leave_wide point, so waiting costs one boundary.
+        if (!stream_lease_.valid() || walk_.active || wide_active_) { return; }
+        diagnostic("[wide] return_stream_lease: " +
+                       lease_text(stream_lease_.pool, stream_lease_.first, stream_lease_.count, stream_lease_.memory.data) +
+                       " + " + lease_text(stream_wide_lease_.pool, stream_wide_lease_.first, stream_wide_lease_.count,
+                                          stream_wide_lease_.memory.data) +
+                       " + " + lease_text(stream_walk_lease_.pool, stream_walk_lease_.first, stream_walk_lease_.count,
+                                          stream_walk_lease_.memory.data) +
+                       "; wide_active=" + std::string(wide_active_ ? "true" : "false") +
+                       "; busy:" + side_busy_text() + thread_text(),
+                   DiagnosticLevel::Info);
+        fence_side_streams(); // the ring return re-leases to ExpertStream copies — pending ones must drain
         const auto stream_ring_frames = stream_lease_.count;
         const auto stream_wide_frames = stream_wide_lease_.count;
         const auto stream_walk_frames = stream_walk_lease_.count;
@@ -7057,6 +7160,9 @@ private:
         if (target == pool_->backed_pages()) { return; }
         const std::lock_guard<std::mutex> lock(vram_mutex_);
         device_.synchronize();
+        // The sync waits only for what was enqueued before it; another thread can hand the pages this
+        // shrink drops to a fresh call while it waited (Xid 31 hunt, 2026-11-18). Re-check before unmap.
+        if (!pool_->can_back(target)) { return; }
         const std::size_t before = kv_vmm_->mapped_bytes();
         pool_->set_backed_pages(target);
         const auto need = kv_chunks(plan_, target);
@@ -7796,6 +7902,7 @@ private:
     PinnedHostBuffer flush_host_{1};
     DeviceBuffer flush_device_;
     cudaEvent_t flush_uploaded_ = nullptr;
+    cudaEvent_t wide_fence_ = nullptr; // Xid 31 hunt: reused by fence_side_streams at every lease give-back
 
     // Last: its thread reads the source, the control law and the residency, so it stops first.
     std::unique_ptr<VramMonitor> monitor_;
